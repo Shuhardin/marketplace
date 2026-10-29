@@ -1,13 +1,20 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 
+	pb "payment_service/proto"
+
 	"github.com/hashicorp/consul/api"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -60,9 +67,48 @@ func registerInConsul() {
 	log.Println("Зарегистрирован в Consul как", name)
 }
 
+type paymentGRPCServer struct {
+	pb.UnimplementedPaymentServiceServer
+}
+
+func (s *paymentGRPCServer) CheckPaymentStatus(ctx context.Context, req *pb.PaymentRequest) (*pb.PaymentResponse, error) {
+	log.Printf("gRPC запрос: order=%s, failure=%v\n", req.OrderId, req.SimulateFailure)
+
+	//имитация сбоя
+	if req.SimulateFailure {
+		return nil, status.Error(codes.Unavailable, "Payment_service временно недоступен")
+	}
+
+	//успешный ответ
+	return &pb.PaymentResponse{
+		TransactionId: "txn-" + req.OrderId,
+		Status:        "SUCCESS",
+		Message:       "Платеж прошел успешно",
+	}, nil
+}
+
+func startGRPCServer() {
+	lis, err := net.Listen("tcp", ":50051")
+	if err != nil {
+		log.Fatalf("Ошибка подключения: %v", err)
+	}
+
+	s := grpc.NewServer()
+	pb.RegisterPaymentServiceServer(s, &paymentGRPCServer{})
+
+	log.Println("gRPC сервер запущен на :50051")
+
+	go func() {
+		if err := s.Serve(lis); err != nil {
+			log.Fatalf("Ошибка подключения: %v", err)
+		}
+	}()
+}
+
 func main() {
 	registerInConsul()
 	connectRabbitMQ()
+	startGRPCServer()
 
 	//подписка на очередь OrderCreated
 	subscribeToQueue("order_created", func(body []byte) {

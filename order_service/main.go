@@ -1,16 +1,22 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
 	"sync"
 	"time"
 
+	pb "order_service/proto"
+
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/hashicorp/consul/api"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type OrderItem struct {
@@ -161,9 +167,109 @@ func registerInConsul() {
 	log.Println("Зарегистрирован в Consul как", name)
 }
 
+type CBState int
+
+const (
+	StateClosed CBState = iota
+	StateOpen
+	StateHalfOpen
+)
+
+type CircuitBreaker struct {
+	mu           sync.Mutex
+	state        CBState
+	failures     int
+	maxFailures  int
+	resetTimeout time.Duration
+	lastFailTime time.Time
+}
+
+func NewCircuitBreaker() *CircuitBreaker {
+	return &CircuitBreaker{
+		state:        StateClosed,
+		maxFailures:  3,
+		resetTimeout: 5 * time.Second,
+	}
+}
+
+func (cb *CircuitBreaker) Execute(fn func() (interface{}, error)) (interface{}, error) {
+	cb.mu.Lock()
+	//проверка состояний
+	if cb.state == StateOpen {
+		if time.Since(cb.lastFailTime) > cb.resetTimeout {
+			cb.state = StateHalfOpen
+			log.Println("CBState: HALF-OPEN")
+		} else {
+			cb.mu.Unlock()
+			return nil, errors.New("CB is OPEN")
+		}
+	}
+	cb.mu.Unlock()
+
+	res, err := fn()
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	if err != nil {
+		cb.failures++
+		cb.lastFailTime = time.Now()
+		if cb.failures >= cb.maxFailures || cb.state == StateHalfOpen {
+			cb.state = StateOpen
+			log.Println("CBState: OPEN")
+		}
+	} else {
+		if cb.state == StateHalfOpen {
+			cb.state = StateClosed
+			cb.failures = 0
+			log.Println("CBState: CLOSED")
+		}
+		cb.failures = 0
+	}
+	return res, err
+}
+
+// gRPC клиент
+var cb = NewCircuitBreaker()
+var grpcClient pb.PaymentServiceClient
+
+func initGRPCClient() {
+	conn, err := grpc.NewClient("payment:50051", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatalf("Не удалось подключиться к gRPC: %v", err)
+	}
+	grpcClient = pb.NewPaymentServiceClient(conn)
+	log.Println("gRPC-клиент подключен к :50051")
+}
+
+// http эндпоинт
+func checkPayment(c *gin.Context) {
+	orderID := c.Param("orderId")
+	simulate := c.Query("fail") == "true"
+
+	res, err := cb.Execute(func() (interface{}, error) {
+		return grpcClient.CheckPaymentStatus(context.Background(), &pb.PaymentRequest{
+			OrderId:         orderID,
+			Amount:          100,
+			SimulateFailure: simulate,
+		})
+	})
+
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"transaction_id": "fallback-tx",
+			"status":         "PROCESSING",
+			"message":        "Платежная система временно недоступна, попробуйте позже",
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, res)
+}
+
 func main() {
 	registerInConsul()
 	connectRabbitMQ()
+	initGRPCClient()
 	//подписка на PaymentCompleted
 	subscribeToQueue("payment_completed", func(body []byte) {
 		var event PaymentCompletedEvent
@@ -209,6 +315,8 @@ func main() {
 	r.GET("/api/orders", getOrders)
 	r.GET("/api/orders/:id", getOrder)
 	r.POST("/api/orders", createOrder)
+
+	r.GET("/check-payment/:orderId", checkPayment)
 
 	port := os.Getenv("PORT")
 	if port == "" {

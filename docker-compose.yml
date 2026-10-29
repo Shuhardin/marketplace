@@ -60,6 +60,7 @@ services:
     depends_on:
       - consul
       - rabbitmq
+      - payment
 
   graphql:
     build: ./graphql_gateway
@@ -85,6 +86,8 @@ services:
       PORT: "8086"
       CONSUL_ADDR: "consul:8500"
       RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+    ports:
+      - "50051:50051"
     depends_on:
       - consul
       - rabbitmq
