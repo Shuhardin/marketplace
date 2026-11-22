@@ -25,19 +25,6 @@ type OrderItem struct {
 	Price     float64 `json:"price"`
 }
 
-type Order struct {
-	ID            string      `json:"id"`
-	UserID        string      `json:"user_id" binding:"required"`
-	CreatedAt     string      `json:"created_at"`
-	Items         []OrderItem `json:"items" binding:"required"`
-	Status        string      `json:"status"`
-	TotalAmount   float64     `json:"total_amount"`
-	TransactionID string      `json:"transaction_id"`
-}
-
-var orders = make(map[string]Order)
-var ordersMutex sync.Mutex
-
 var instanceID = os.Getenv("INSTANCE_NAME")
 
 func getOrders(c *gin.Context) { //заказы пользователя
@@ -47,15 +34,7 @@ func getOrders(c *gin.Context) { //заказы пользователя
 		return
 	}
 
-	ordersMutex.Lock()
-	defer ordersMutex.Unlock()
-
-	var list = make([]Order, 0)
-	for _, o := range orders {
-		if userID == o.UserID {
-			list = append(list, o)
-		}
-	}
+	list := getOrdersByUser(userID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"instance_id": instanceID,
@@ -67,10 +46,7 @@ func getOrders(c *gin.Context) { //заказы пользователя
 func getOrder(c *gin.Context) { //заказ по ID
 	id := c.Param("id")
 
-	ordersMutex.Lock()
-	defer ordersMutex.Unlock()
-
-	order, exists := orders[id]
+	order, exists := getOrderFromReadModel(id)
 	if !exists {
 		c.JSON(http.StatusNotFound, gin.H{"error": "нет такого заказа"})
 		return
@@ -82,39 +58,87 @@ func getOrder(c *gin.Context) { //заказ по ID
 	})
 }
 
+// Демо-эндпоинт для проверки сырых событий из ES для отчета
+func getOrderEvents(c *gin.Context) {
+	id := c.Param("id")
+	events := loadEvents(id)
+	c.JSON(http.StatusOK, gin.H{
+		"order_id": id,
+		"count":    len(events),
+		"events":   events,
+	})
+}
+
 func createOrder(c *gin.Context) {
-	var order Order
-	if err := c.ShouldBindJSON(&order); err != nil {
+	// Временная структура для парсинга запроса
+	var req struct {
+		UserID string      `json:"user_id" binding:"required"`
+		Items  []OrderItem `json:"items" binding:"required"`
+	}
+
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "user_id и items обязательны"})
 		return
 	}
 
-	order.ID = uuid.New().String()
-	order.CreatedAt = time.Now().Format(time.RFC3339)
-	order.Status = "PENDING"
+	orderID := uuid.New().String()
+	createdAt := time.Now().Format(time.RFC3339)
 
-	order.TotalAmount = 0
-	for _, item := range order.Items {
-		order.TotalAmount += item.Price * float64(item.Quantity)
+	var total float64
+	for _, item := range req.Items {
+		total += item.Price * float64(item.Quantity)
 	}
 
-	ordersMutex.Lock()
-	orders[order.ID] = order
-	ordersMutex.Unlock()
+	payload := map[string]interface{}{
+		"userId":      req.UserID,
+		"items":       req.Items,
+		"totalAmount": total,
+		"createdAt":   createdAt,
+	}
+
+	if err := EmitEvent(orderID, EventOrderCreated, payload); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	}
 
 	publishEvent("order_created", OrderCreatedEvent{
-		OrderID:     order.ID,
-		UserID:      order.UserID,
-		Items:       order.Items,
-		TotalAmount: order.TotalAmount,
-		CreatedAt:   order.CreatedAt,
+		OrderID:     orderID,
+		UserID:      req.UserID,
+		Items:       req.Items,
+		TotalAmount: total,
+		CreatedAt:   createdAt,
 	})
 
 	c.JSON(http.StatusCreated, gin.H{
 		"instance_id": instanceID,
 		"message":     "Заказ создан",
-		"order":       order,
+		"order":       orderID,
 	})
+}
+
+func payOrder(c *gin.Context) {
+	orderID := c.Param("id")
+
+	payload := map[string]interface{}{
+		"transactionId": "manual-tx-" + uuid.New().String()[:8],
+	}
+
+	if err := EmitEvent(orderID, EventOrderPaid, payload); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "Заказ оплачен", "order_id": orderID})
+}
+
+func cancelOrder(c *gin.Context) {
+	orderID := c.Param("id")
+
+	if err := EmitEvent(orderID, EventOrderCancelled, map[string]interface{}{}); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "Заказ отменен", "order_id": orderID})
 }
 
 func healthCheck(c *gin.Context) {
@@ -267,6 +291,14 @@ func checkPayment(c *gin.Context) {
 }
 
 func main() {
+	// Инициализация кафки
+	kafkaBrokers := []string{os.Getenv("KAFKA_BROKERS")}
+	if kafkaBrokers[0] == "" {
+		kafkaBrokers = []string{"kafka:9092"}
+	}
+	InitKafkaProducer(kafkaBrokers)
+	StartProjectionWorker(kafkaBrokers)
+
 	registerInConsul()
 	connectRabbitMQ()
 	initGRPCClient()
@@ -278,14 +310,14 @@ func main() {
 			return
 		}
 
-		ordersMutex.Lock()
-		if order, ok := orders[event.OrderID]; ok {
-			order.Status = "CONFIRMED"
-			order.TransactionID = event.TransactionID
-			orders[event.OrderID] = order
-			log.Printf("Заказ %s CONFIRMED\n", event.OrderID)
+		err := EmitEvent(event.OrderID, EventOrderPaid, map[string]interface{}{
+			"transactionId": event.TransactionID,
+		})
+		if err != nil {
+			log.Printf("Не удалось подтвердить оплату для %s: %v", event.OrderID, err)
+		} else {
+			log.Printf("Заказ %s подтвержден через сагу", event.OrderID)
 		}
-		ordersMutex.Unlock()
 	})
 
 	//подписка на PaymentFailed (компенсация)
@@ -296,25 +328,32 @@ func main() {
 			return
 		}
 
-		ordersMutex.Lock()
-		if order, ok := orders[event.OrderID]; ok {
-			order.Status = "CANCELLED"
-			orders[event.OrderID] = order
-			log.Printf("Заказ %s CANCELLED по причине %s\n", event.OrderID, event.Reason)
-		}
-		ordersMutex.Unlock()
-
-		publishEvent("order_cancelled", map[string]string{
-			"orderId": event.OrderID,
+		err := EmitEvent(event.OrderID, EventOrderCancelled, map[string]interface{}{
+			"reason": event.Reason,
 		})
+		if err != nil {
+			log.Printf("Не удалось отменить заказ %s: %v", event.OrderID, err)
+		} else {
+			log.Printf("Заказ %s отменен через сагу", event.OrderID)
+			publishEvent("order_cancelled", map[string]string{
+				"orderId": event.OrderID,
+			})
+		}
 	})
 
 	r := gin.Default()
 
 	r.GET("/health", healthCheck)
+
+	//Чтение
 	r.GET("/api/orders", getOrders)
 	r.GET("/api/orders/:id", getOrder)
+	r.GET("/api/orders/:id/events", getOrderEvents)
+
+	//Запись
 	r.POST("/api/orders", createOrder)
+	r.POST("/api/orders/:id/pay", payOrder)
+	r.POST("/api/orders/:id/cancel", cancelOrder)
 
 	r.GET("/check-payment/:orderId", checkPayment)
 
