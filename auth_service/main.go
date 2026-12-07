@@ -6,6 +6,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"log"
 	"net/http"
 	"os"
@@ -22,14 +23,23 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-var jwtSecret = []byte("secret-key")
+type User struct {
+	ID           string
+	Username     string
+	PasswordHash []byte
+	Role         string
+}
 
-var users = make(map[string]string)
+var jwtSecret []byte
+
+var users = make(map[string]User)
 var usersMutex sync.Mutex
 
 type AuthRequest struct {
-	Username string `json:"username" binding:"required"`
+	Email    string `json:"email" binding:"required,email"`
+	Username string `json:"username"`
 	Password string `json:"password" binding:"required"`
+	Role     string `json:"role" binding:"omitempty,oneof=user admin"`
 }
 
 // Register godoc
@@ -45,15 +55,27 @@ type AuthRequest struct {
 func register(c *gin.Context) {
 	var req AuthRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "username и password обязательны"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Проверьте почту и пароль"})
 		return
+	}
+
+	if req.Role == "" {
+		req.Role = "user"
+	}
+
+	if req.Role == "admin" {
+		code := os.Getenv("ADMIN_REGISTRATION_CODE")
+		if code == "" || c.GetHeader("X-Admin-Code") != code {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Неверный код регистрации админа"})
+			return
+		}
 	}
 
 	usersMutex.Lock()
 	defer usersMutex.Unlock()
 
-	if _, exists := users[req.Username]; exists {
-		c.JSON(http.StatusConflict, gin.H{"error": "Такой пользователь уже существует"})
+	if _, exists := users[req.Email]; exists {
+		c.JSON(http.StatusConflict, gin.H{"error": "Пользователь с такой почтой уже существует"})
 		return
 	}
 
@@ -63,7 +85,12 @@ func register(c *gin.Context) {
 		return
 	}
 
-	users[req.Username] = string(hashedPassword)
+	users[req.Email] = User{
+		ID:           rand.Text(),
+		Username:     req.Username,
+		PasswordHash: hashedPassword,
+		Role:         req.Role,
+	}
 	c.JSON(http.StatusCreated, gin.H{"message": "Пользователь создан"})
 }
 
@@ -81,12 +108,12 @@ func register(c *gin.Context) {
 func login(c *gin.Context) {
 	var req AuthRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "username и password обязательны"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "email и password обязательны"})
 		return
 	}
 
 	usersMutex.Lock()
-	hashedPassword, exists := users[req.Username]
+	user, exists := users[req.Email]
 	usersMutex.Unlock()
 
 	if !exists {
@@ -94,14 +121,15 @@ func login(c *gin.Context) {
 		return
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(hashedPassword), []byte(req.Password)); err != nil {
+	if err := bcrypt.CompareHashAndPassword(user.PasswordHash, []byte(req.Password)); err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "неправильный пароль"})
 		return
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"username": req.Username,
-		"exp":      time.Now().Add(time.Hour * 24).Unix(),
+		"sub":  user.ID,
+		"role": user.Role,
+		"exp":  time.Now().Add(time.Hour * 24).Unix(),
 	})
 
 	tokenString, err := token.SignedString(jwtSecret)
@@ -111,42 +139,6 @@ func login(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"token": tokenString})
-}
-
-func authMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authHeader := c.GetHeader("Authorization")
-		if authHeader == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Токен отсутствует"})
-			c.Abort()
-			return
-		}
-
-		tokenString := ""
-		if len(authHeader) > 7 && authHeader[:7] == "Bearer " {
-			tokenString = authHeader[7:]
-		} else {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Неверный формат токена"})
-			c.Abort()
-			return
-		}
-
-		token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-			return jwtSecret, nil
-		})
-
-		if err != nil || !token.Valid {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Невалидный токен"})
-			c.Abort()
-			return
-		}
-
-		if claims, ok := token.Claims.(jwt.MapClaims); ok {
-			c.Set("username", claims["username"])
-		}
-
-		c.Next()
-	}
 }
 
 // Me godoc
@@ -159,11 +151,27 @@ func authMiddleware() gin.HandlerFunc {
 // @Failure 401 {object} map[string]string
 // @Router /me [get]
 func me(c *gin.Context) {
-	username, _ := c.Get("username")
-	c.JSON(http.StatusOK, gin.H{
-		"username": username,
-		"message":  "Это защищенный эндпоинт",
-	})
+	userID := c.GetHeader("X-User-Id")
+	if userID == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Нет ID пользователя"})
+		return
+	}
+
+	usersMutex.Lock()
+	defer usersMutex.Unlock()
+
+	for _, user := range users {
+		if user.ID == userID {
+			c.JSON(http.StatusOK, gin.H{
+				"id":       user.ID,
+				"username": user.Username,
+				"role":     user.Role,
+			})
+			return
+		}
+	}
+
+	c.JSON(http.StatusNotFound, gin.H{"error": "Пользователь не найден"})
 }
 
 func healthCheck(c *gin.Context) {
@@ -217,6 +225,11 @@ func registerInConsul() {
 }
 
 func main() {
+	jwtSecret = []byte(os.Getenv("JWT_SECRET"))
+	if len(jwtSecret) == 0 {
+		log.Fatal("JWT_SECRET не задан")
+	}
+
 	registerInConsul()
 
 	r := gin.Default()
@@ -226,9 +239,7 @@ func main() {
 	r.POST("/register", register)
 	r.POST("/login", login)
 
-	protected := r.Group("/")
-	protected.Use(authMiddleware())
-	protected.GET("/me", me)
+	r.GET("/me", me)
 
 	port := os.Getenv("PORT")
 	if port == "" {

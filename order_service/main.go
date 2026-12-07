@@ -70,6 +70,13 @@ func getOrderEvents(c *gin.Context) {
 }
 
 func createOrder(c *gin.Context) {
+
+	role := c.GetHeader("X-User-Role")
+	if role != "user" && role != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Нет прав на создание заказа"})
+		return
+	}
+
 	// Временная структура для парсинга запроса
 	var req struct {
 		UserID string      `json:"user_id" binding:"required"`

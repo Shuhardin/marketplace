@@ -228,6 +228,17 @@ func registerInConsul() {
 
 }
 
+func requireAdmin(c *gin.Context) {
+	if c.GetHeader("X-User-Role") != "admin" {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"error": "Действие доступно только администратору",
+		})
+		return
+	}
+
+	c.Next()
+}
+
 func main() {
 	registerInConsul()
 
@@ -237,9 +248,9 @@ func main() {
 
 	r.GET("/products", getProducts)
 	r.GET("/products/:id", getProduct)
-	r.POST("/products", createProduct)
-	r.PUT("/products/:id", updateProduct)
-	r.DELETE("/products/:id", deleteProduct)
+	r.POST("/products", requireAdmin, createProduct)
+	r.PUT("/products/:id", requireAdmin, updateProduct)
+	r.DELETE("/products/:id", requireAdmin, deleteProduct)
 
 	port := os.Getenv("PORT")
 	if port == "" {
