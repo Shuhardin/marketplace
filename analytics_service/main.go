@@ -3,16 +3,22 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Структура для ответа
@@ -32,7 +38,55 @@ var (
 	orderAmounts = make(map[string]float64)
 )
 
+func loggingMiddleware(c *gin.Context) {
+	start := time.Now()
+
+	c.Next()
+
+	status := c.Writer.Status()
+	method := c.Request.Method
+	endpoint := c.FullPath()
+	statusCode := strconv.Itoa(status)
+	duration := time.Since(start).Seconds()
+
+	httpRequestsTotal.WithLabelValues(method, endpoint, statusCode).Inc()
+
+	httpRequestDuration.WithLabelValues(method, endpoint).Observe(duration)
+
+	if status >= 400 {
+		errorsTotal.WithLabelValues(method, endpoint, statusCode).Inc()
+	}
+
+	level := slog.LevelInfo
+
+	if status >= 500 {
+		level = slog.LevelError
+	} else if status >= 400 {
+		level = slog.LevelWarn
+	}
+
+	span := trace.SpanFromContext(c.Request.Context())
+	traceID := span.SpanContext().TraceID().String()
+
+	slog.Log(c.Request.Context(), level, "HTTP request",
+		"method", c.Request.Method,
+		"endpoint", c.Request.URL.Path,
+		"status", status,
+		"duration", time.Since(start).String(),
+		"trace_id", traceID,
+	)
+}
+
 func main() {
+	handler := slog.NewJSONHandler(os.Stdout, nil)
+	logger := slog.New(handler).With("service_name", "analytics")
+	slog.SetDefault(logger)
+
+	provider := initTracing()
+	defer provider.Shutdown(context.Background())
+
+	initMetrics()
+
 	brokers := strings.Split(os.Getenv("KAFKA_BROKERS"), ",")
 	if len(brokers) == 0 || brokers[0] == "" {
 		brokers = []string{"kafka:9092"}
@@ -40,7 +94,13 @@ func main() {
 
 	go consumeKafka(brokers)
 
-	r := gin.Default()
+	r := gin.New()
+	r.Use(otelgin.Middleware("analytics"))
+	r.Use(loggingMiddleware)
+	r.Use(gin.Recovery())
+
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+
 	r.GET("/health", func(c *gin.Context) { c.JSON(200, gin.H{"status": "OK"}) })
 
 	r.GET("/analytics/summary", func(c *gin.Context) {
@@ -53,7 +113,7 @@ func main() {
 	if port == "" {
 		port = "8088"
 	}
-	log.Printf("Analytics Service запущен на :%s", port)
+	slog.Info("Analytics Service запущен", "port", port)
 	r.Run(":" + port)
 }
 
@@ -70,27 +130,58 @@ func consumeKafka(brokers []string) {
 	})
 	defer reader.Close()
 
-	log.Println("Analytics consumer запущен")
+	slog.Info("Analytics consumer запущен")
 
 	for {
 		msg, err := reader.ReadMessage(context.Background())
 		if err != nil {
-			log.Printf("Ошибка чтения Kafka: %v", err)
+			slog.Warn("Ошибка чтения Kafka", "error", err)
 			time.Sleep(2 * time.Second)
 			continue
 		}
 
-		var event struct {
-			OrderID   string          `json:"orderId"`
-			EventType string          `json:"eventType"`
-			Payload   json.RawMessage `json:"payload"`
-		}
+		func() {
+			carrier := propagation.MapCarrier{}
 
-		if err := json.Unmarshal(msg.Value, &event); err != nil {
-			continue
-		}
+			for _, header := range msg.Headers {
+				carrier[header.Key] = string(header.Value)
+			}
 
-		processEvent(event.OrderID, event.EventType, event.Payload)
+			ctx := otel.GetTextMapPropagator().Extract(
+				context.Background(),
+				carrier,
+			)
+
+			ctx, span := otel.Tracer("analytics").Start(
+				ctx,
+				"consume_kafka_event",
+				trace.WithSpanKind(trace.SpanKindConsumer),
+			)
+			defer span.End()
+
+			traceID := span.SpanContext().TraceID().String()
+
+			var event struct {
+				OrderID   string          `json:"orderId"`
+				EventType string          `json:"eventType"`
+				Payload   json.RawMessage `json:"payload"`
+			}
+
+			if err := json.Unmarshal(msg.Value, &event); err != nil {
+				slog.Error("Ошибка парсинга события из Kafka",
+					"error", err,
+					"trace_id", traceID)
+				return
+			}
+
+			processEvent(event.OrderID, event.EventType, event.Payload)
+
+			slog.Info("Событие Kafka обработано",
+				"order_id", event.OrderID,
+				"event_type", event.EventType,
+				"trace_id", traceID)
+		}()
+
 	}
 }
 
@@ -107,17 +198,20 @@ func processEvent(orderID, eventType string, payload json.RawMessage) {
 
 		stats.TotalOrders++
 		stats.CreatedCount++
+		ordersCreatedTotal.Inc()
 		orderAmounts[orderID] = p.TotalAmount
 		stats.AverageAmount = calculateAverage()
 
 	case "OrderPaid":
 		stats.PaidCount++
+		ordersPaidTotal.Inc()
 		stats.TotalPaidSum += orderAmounts[orderID]
 
 	case "OrderCancelled":
 		stats.CancelledCount++
+		ordersCancelledTotal.Inc()
 	}
-	log.Printf("Аналитика обновлена: %+v", stats)
+	slog.Info("Аналитика обновлена", "stats", stats)
 }
 
 func calculateAverage() float64 {

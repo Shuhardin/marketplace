@@ -43,6 +43,11 @@ func (l *rateLimiter) allow(ip string) (bool, int, time.Time) {
 
 func (l *rateLimiter) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" && r.Method == http.MethodGet {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		ip := r.Header.Get("X-Real-IP")
 		if ip == "" {
 			host, _, err := net.SplitHostPort(r.RemoteAddr)

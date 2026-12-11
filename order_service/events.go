@@ -1,13 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Модель для записи
@@ -134,7 +136,9 @@ func validateTransition(current *Order, eventType string) error {
 	return errors.New("неизвестное событие")
 }
 
-func EmitEvent(orderId string, eventType string, payload map[string]interface{}) error {
+func EmitEvent(ctx context.Context, orderId string, eventType string, payload map[string]interface{}) error {
+	traceID := trace.SpanContextFromContext(ctx).TraceID().String()
+
 	current := Rehydrate(loadEvents(orderId))
 	if err := validateTransition(current, eventType); err != nil {
 		return err
@@ -152,10 +156,11 @@ func EmitEvent(orderId string, eventType string, payload map[string]interface{})
 	}
 
 	saveEvent(event)
-	log.Printf("Событие сохранено в EventStore %s", orderId)
+	slog.Info("Событие сохранено в EventStore", "order_id", orderId,
+		"trace_id", traceID)
 
-	if err := publishToKafka(event); err != nil {
-		log.Printf("Не удалось отправить сообщение в Kafka: %v", err)
+	if err := publishToKafka(ctx, event); err != nil {
+		slog.Error("Не удалось отправить сообщение в Kafka", "error", err, "trace_id", traceID)
 	}
 
 	return nil
@@ -215,7 +220,7 @@ func updateReadModel(e Event) {
 	}
 
 	readModelStore[e.OrderID] = card
-	log.Printf("readModelStore обновлен")
+	slog.Info("readModelStore обновлен")
 }
 
 func getOrderFromReadModel(orderId string) (OrderReadModel, bool) {

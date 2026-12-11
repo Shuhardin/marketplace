@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -15,6 +16,11 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/hashicorp/consul/api"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -70,6 +76,12 @@ func getOrderEvents(c *gin.Context) {
 }
 
 func createOrder(c *gin.Context) {
+	ctx, span := otel.Tracer("order").Start(
+		c.Request.Context(),
+		"create_order",
+		trace.WithSpanKind(trace.SpanKindInternal),
+	)
+	defer span.End()
 
 	role := c.GetHeader("X-User-Role")
 	if role != "user" && role != "admin" {
@@ -103,11 +115,11 @@ func createOrder(c *gin.Context) {
 		"createdAt":   createdAt,
 	}
 
-	if err := EmitEvent(orderID, EventOrderCreated, payload); err != nil {
+	if err := EmitEvent(ctx, orderID, EventOrderCreated, payload); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	}
 
-	publishEvent("order_created", OrderCreatedEvent{
+	publishEvent(ctx, "order_created", OrderCreatedEvent{
 		OrderID:     orderID,
 		UserID:      req.UserID,
 		Items:       req.Items,
@@ -129,7 +141,7 @@ func payOrder(c *gin.Context) {
 		"transactionId": "manual-tx-" + uuid.New().String()[:8],
 	}
 
-	if err := EmitEvent(orderID, EventOrderPaid, payload); err != nil {
+	if err := EmitEvent(c.Request.Context(), orderID, EventOrderPaid, payload); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -140,7 +152,7 @@ func payOrder(c *gin.Context) {
 func cancelOrder(c *gin.Context) {
 	orderID := c.Param("id")
 
-	if err := EmitEvent(orderID, EventOrderCancelled, map[string]interface{}{}); err != nil {
+	if err := EmitEvent(c.Request.Context(), orderID, EventOrderCancelled, map[string]interface{}{}); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -163,7 +175,7 @@ func registerInConsul() {
 
 	client, err := api.NewClient(config)
 	if err != nil {
-		log.Println("Не удалось подключиться к Consul:", err)
+		slog.Error("Не удалось подключиться к Consul", "error", err)
 		return
 	}
 
@@ -191,11 +203,11 @@ func registerInConsul() {
 
 	err = client.Agent().ServiceRegister(registration)
 	if err != nil {
-		log.Println("Ошибка регистрации в Consul:", err)
+		slog.Error("Ошибка регистрации в Consul", "error", err)
 		return
 	}
 
-	log.Println("Зарегистрирован в Consul как", name)
+	slog.Info("Зарегистрирован в Consul", "instance", name)
 }
 
 type CBState int
@@ -229,7 +241,7 @@ func (cb *CircuitBreaker) Execute(fn func() (interface{}, error)) (interface{}, 
 	if cb.state == StateOpen {
 		if time.Since(cb.lastFailTime) > cb.resetTimeout {
 			cb.state = StateHalfOpen
-			log.Println("CBState: HALF-OPEN")
+			slog.Info("Circuit Breaker", "state", "HALF-OPEN")
 		} else {
 			cb.mu.Unlock()
 			return nil, errors.New("CB is OPEN")
@@ -246,13 +258,13 @@ func (cb *CircuitBreaker) Execute(fn func() (interface{}, error)) (interface{}, 
 		cb.lastFailTime = time.Now()
 		if cb.failures >= cb.maxFailures || cb.state == StateHalfOpen {
 			cb.state = StateOpen
-			log.Println("CBState: OPEN")
+			slog.Warn("Circuit Breaker", "state", "OPEN")
 		}
 	} else {
 		if cb.state == StateHalfOpen {
 			cb.state = StateClosed
 			cb.failures = 0
-			log.Println("CBState: CLOSED")
+			slog.Info("Circuit Breaker", "state", "CLOSED")
 		}
 		cb.failures = 0
 	}
@@ -264,12 +276,16 @@ var cb = NewCircuitBreaker()
 var grpcClient pb.PaymentServiceClient
 
 func initGRPCClient() {
-	conn, err := grpc.NewClient("payment:50051", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("payment:50051",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
+	)
 	if err != nil {
-		log.Fatalf("Не удалось подключиться к gRPC: %v", err)
+		slog.Error("Не удалось подключиться к gRPC", "error", err)
+		os.Exit(1)
 	}
 	grpcClient = pb.NewPaymentServiceClient(conn)
-	log.Println("gRPC-клиент подключен к :50051")
+	slog.Info("gRPC-клиент подключен к :50051")
 }
 
 // http эндпоинт
@@ -278,7 +294,7 @@ func checkPayment(c *gin.Context) {
 	simulate := c.Query("fail") == "true"
 
 	res, err := cb.Execute(func() (interface{}, error) {
-		return grpcClient.CheckPaymentStatus(context.Background(), &pb.PaymentRequest{
+		return grpcClient.CheckPaymentStatus(c.Request.Context(), &pb.PaymentRequest{
 			OrderId:         orderID,
 			Amount:          100,
 			SimulateFailure: simulate,
@@ -297,7 +313,55 @@ func checkPayment(c *gin.Context) {
 	c.JSON(http.StatusOK, res)
 }
 
+func loggingMiddleware(c *gin.Context) {
+	start := time.Now()
+
+	c.Next()
+
+	status := c.Writer.Status()
+	method := c.Request.Method
+	endpoint := c.FullPath()
+	statusCode := strconv.Itoa(status)
+	duration := time.Since(start).Seconds()
+
+	httpRequestsTotal.WithLabelValues(method, endpoint, statusCode).Inc()
+
+	httpRequestDuration.WithLabelValues(method, endpoint).Observe(duration)
+
+	if status >= 400 {
+		errorsTotal.WithLabelValues(method, endpoint, statusCode).Inc()
+	}
+
+	level := slog.LevelInfo
+
+	if status >= 500 {
+		level = slog.LevelError
+	} else if status >= 400 {
+		level = slog.LevelWarn
+	}
+
+	span := trace.SpanFromContext(c.Request.Context())
+	traceID := span.SpanContext().TraceID().String()
+
+	slog.Log(c.Request.Context(), level, "HTTP request",
+		"method", c.Request.Method,
+		"endpoint", c.Request.URL.Path,
+		"status", status,
+		"duration", time.Since(start).String(),
+		"trace_id", traceID,
+	)
+}
+
 func main() {
+	handler := slog.NewJSONHandler(os.Stdout, nil)
+	logger := slog.New(handler).With("service_name", "order")
+	slog.SetDefault(logger)
+
+	provider := initTracing()
+	defer provider.Shutdown(context.Background())
+
+	initMetrics()
+
 	// Инициализация кафки
 	kafkaBrokers := []string{os.Getenv("KAFKA_BROKERS")}
 	if kafkaBrokers[0] == "" {
@@ -310,45 +374,53 @@ func main() {
 	connectRabbitMQ()
 	initGRPCClient()
 	//подписка на PaymentCompleted
-	subscribeToQueue("payment_completed", func(body []byte) {
+	subscribeToQueue("payment_completed", func(ctx context.Context, body []byte) {
+		traceID := trace.SpanContextFromContext(ctx).TraceID().String()
 		var event PaymentCompletedEvent
 		if err := json.Unmarshal(body, &event); err != nil {
-			log.Println("Ошибка парсинга PaymentCompleted:", err)
+			slog.Error("Ошибка парсинга PaymentCompleted", "error", err, "trace_id", traceID)
 			return
 		}
 
-		err := EmitEvent(event.OrderID, EventOrderPaid, map[string]interface{}{
+		err := EmitEvent(ctx, event.OrderID, EventOrderPaid, map[string]interface{}{
 			"transactionId": event.TransactionID,
 		})
 		if err != nil {
-			log.Printf("Не удалось подтвердить оплату для %s: %v", event.OrderID, err)
+			slog.Error("Не удалось подтвердить оплату", "order_id", event.OrderID, "error", err, "trace_id", traceID)
 		} else {
-			log.Printf("Заказ %s подтвержден через сагу", event.OrderID)
+			slog.Info("Заказ подтвержден через сагу", "order_id", event.OrderID, "trace_id", traceID)
+			publishEvent(ctx, "order_paid", event)
 		}
 	})
 
 	//подписка на PaymentFailed (компенсация)
-	subscribeToQueue("payment_failed", func(body []byte) {
+	subscribeToQueue("payment_failed", func(ctx context.Context, body []byte) {
+		traceID := trace.SpanContextFromContext(ctx).TraceID().String()
 		var event PaymentFailedEvent
 		if err := json.Unmarshal(body, &event); err != nil {
-			log.Println("Ошибка парсинга PaymentCompleted:", err)
+			slog.Error("Ошибка парсинга PaymentCompleted", "error", err, "trace_id", traceID)
 			return
 		}
 
-		err := EmitEvent(event.OrderID, EventOrderCancelled, map[string]interface{}{
+		err := EmitEvent(ctx, event.OrderID, EventOrderCancelled, map[string]interface{}{
 			"reason": event.Reason,
 		})
 		if err != nil {
-			log.Printf("Не удалось отменить заказ %s: %v", event.OrderID, err)
+			slog.Error("Не удалось отменить заказ", "order_id", event.OrderID, "error", err, "trace_id", traceID)
 		} else {
-			log.Printf("Заказ %s отменен через сагу", event.OrderID)
-			publishEvent("order_cancelled", map[string]string{
+			slog.Warn("Заказ отменен через сагу", "order_id", event.OrderID, "trace_id", traceID)
+			publishEvent(ctx, "order_cancelled", map[string]string{
 				"orderId": event.OrderID,
 			})
 		}
 	})
 
-	r := gin.Default()
+	r := gin.New()
+	r.Use(otelgin.Middleware("order"))
+	r.Use(loggingMiddleware)
+	r.Use(gin.Recovery())
+
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	r.GET("/health", healthCheck)
 

@@ -1,11 +1,15 @@
 package main
 
 import (
-	"log"
+	"context"
+	"log/slog"
 	"os"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var rabbitConn *amqp.Connection
@@ -33,45 +37,76 @@ func connectRabbitMQ() {
 		if err == nil {
 			break
 		}
-		log.Println("Попытка подключения к RabbitMQ", i+1)
+		slog.Warn("Попытка подключения к RabbitMQ", "attempt", i+1)
 		time.Sleep(3 * time.Second)
 	}
 	if err != nil {
-		log.Fatal("Не удалось подключиться к RabbitMQ", err)
+		slog.Error("Не удалось подключиться к RabbitMQ", "error", err)
+		os.Exit(1)
 	}
 
 	rabbitChannel, err = rabbitConn.Channel()
 	if err != nil {
-		log.Fatal("Не удалось создать канал", err)
+		slog.Error("Не удалось создать канал", "error", err)
+		os.Exit(1)
 	}
 
 	// Объявляем только те очереди, которые читаем
-	declareQueue("payment_completed")
+	declareQueue("order_paid")
 	declareQueue("order_cancelled")
 
-	log.Println("Подключено к RabbitMQ")
+	slog.Info("Подключено к RabbitMQ")
 }
 
 func declareQueue(name string) {
 	_, err := rabbitChannel.QueueDeclare(name, true, false, false, false, nil)
 	if err != nil {
-		log.Fatal("Ошибка объявления очереди:", err)
+		slog.Error("Ошибка объявления очереди", "error", err)
+		os.Exit(1)
 	}
 }
 
 // publishEvent нет
 // Notification только читает
 
-func subscribeToQueue(queueName string, handler func([]byte)) {
+func subscribeToQueue(queueName string, handler func(context.Context, []byte)) {
 	msgs, err := rabbitChannel.Consume(queueName, "", true, false, false, false, nil)
 	if err != nil {
-		log.Fatal("Ошибка подписки:", err)
+		slog.Error("Ошибка подписки", "error", err)
+		os.Exit(1)
 	}
 
 	go func() {
 		for msg := range msgs {
-			log.Printf("Получено из %s: %s\n", queueName, string(msg.Body))
-			handler(msg.Body)
+			func() {
+				carrier := propagation.MapCarrier{}
+
+				for key, value := range msg.Headers {
+					if str, ok := value.(string); ok {
+						carrier[key] = str
+					}
+				}
+
+				ctx := otel.GetTextMapPropagator().Extract(
+					context.Background(),
+					carrier,
+				)
+
+				ctx, span := otel.Tracer("notification").Start(
+					ctx,
+					"consume_"+queueName,
+					trace.WithSpanKind(trace.SpanKindConsumer),
+				)
+				defer span.End()
+
+				traceID := span.SpanContext().TraceID().String()
+
+				slog.Info("Получено сообщение из RabbitMQ", "queue", queueName,
+					"body", string(msg.Body),
+					"trace_id", traceID)
+
+				handler(ctx, msg.Body)
+			}()
 		}
 	}()
 }

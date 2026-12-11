@@ -1,16 +1,22 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/graphql-go/graphql"
 	"github.com/graphql-go/handler"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
+	"go.opentelemetry.io/otel/trace"
 )
 
 /////////СТРУКТУРЫ ДАННЫХ////////
@@ -79,14 +85,14 @@ func fetchProductCached(productID string) (Product, error) { //кэширова�
 	defer cacheMutex.Unlock()
 
 	if p, ok := productCache[productID]; ok {
-		log.Println("Товар есть в кэше:", productID)
+		slog.Info("Товар есть в кэше", "product_id", productID)
 		return p, nil
 	}
 
-	log.Println("Товар из каталога:", productID)
+	slog.Info("Товар из каталога", "product_id", productID)
 	product, err := fetchProduct(productID)
 	if err != nil {
-		log.Println("Нет такого товара")
+		slog.Error("Нет такого товара", "error", err)
 		return Product{}, err
 	}
 
@@ -164,13 +170,62 @@ var queryType = graphql.NewObject(graphql.ObjectConfig{
 	},
 })
 
+func loggingMiddleware(c *gin.Context) {
+	start := time.Now()
+
+	c.Next()
+
+	status := c.Writer.Status()
+	method := c.Request.Method
+	endpoint := c.FullPath()
+	statusCode := strconv.Itoa(status)
+	duration := time.Since(start).Seconds()
+
+	httpRequestsTotal.WithLabelValues(method, endpoint, statusCode).Inc()
+
+	httpRequestDuration.WithLabelValues(method, endpoint).Observe(duration)
+
+	if status >= 400 {
+		errorsTotal.WithLabelValues(method, endpoint, statusCode).Inc()
+	}
+
+	level := slog.LevelInfo
+
+	if status >= 500 {
+		level = slog.LevelError
+	} else if status >= 400 {
+		level = slog.LevelWarn
+	}
+
+	span := trace.SpanFromContext(c.Request.Context())
+	traceID := span.SpanContext().TraceID().String()
+
+	slog.Log(c.Request.Context(), level, "HTTP request",
+		"method", c.Request.Method,
+		"endpoint", c.Request.URL.Path,
+		"status", status,
+		"duration", time.Since(start).String(),
+		"trace_id", traceID,
+	)
+}
+
 func main() {
+	logHandler := slog.NewJSONHandler(os.Stdout, nil)
+	logger := slog.New(logHandler).With("service_name", "graphql")
+	slog.SetDefault(logger)
+
+	provider := initTracing()
+	defer provider.Shutdown(context.Background())
+
+	initMetrics()
+
 	// Создаём схему
 	schema, err := graphql.NewSchema(graphql.SchemaConfig{
 		Query: queryType,
 	})
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("Ошибка", "error", err)
+		os.Exit(1)
 	}
 
 	// Создаём handler
@@ -180,7 +235,13 @@ func main() {
 		Playground: true,
 	})
 
-	r := gin.Default()
+	r := gin.New()
+	r.Use(otelgin.Middleware("graphql"))
+	r.Use(loggingMiddleware)
+	r.Use(gin.Recovery())
+
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+
 	r.POST("/graphql", func(c *gin.Context) {
 		h.ServeHTTP(c.Writer, c.Request)
 	})

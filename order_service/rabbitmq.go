@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"os"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var rabbitConn *amqp.Connection
@@ -42,26 +46,29 @@ func connectRabbitMQ() { //подключение к RabbitMQ
 		if err == nil {
 			break
 		}
-		log.Println("Попытка подключения к RabbitMQ", i+1)
+		slog.Warn("Попытка подключения к RabbitMQ", "attempt", i+1)
 		time.Sleep(3 * time.Second)
 	}
 
 	if err != nil {
-		log.Fatal("Не удалось подключиться к RabbitMQ", err)
+		slog.Error("Не удалось подключиться к RabbitMQ", "error", err)
+		os.Exit(1)
 	}
 
 	rabbitChannel, err = rabbitConn.Channel() //создание канала связи в туннеле Conn
 	if err != nil {
-		log.Fatal("Не удалось подключить канал", err)
+		slog.Error("Не удалось подключить канал", "error", err)
+		os.Exit(1)
 	}
 
 	//объявление очередей
 	declareQueue("order_created")
 	declareQueue("payment_completed")
 	declareQueue("payment_failed")
+	declareQueue("order_paid")
 	declareQueue("order_cancelled")
 
-	log.Println("Подключено к RabbitMQ")
+	slog.Info("Подключено к RabbitMQ")
 }
 
 // объявление очереди
@@ -77,14 +84,34 @@ func declareQueue(name string) {
 		nil,   //доп параметры
 	)
 	if err != nil {
-		log.Fatal("Ошибка объявления очереди:", err)
+		slog.Error("Ошибка объявления очереди", "error", err)
+		os.Exit(1)
 	}
 }
 
-func publishEvent(queueName string, event interface{}) {
+func publishEvent(ctx context.Context, queueName string, event interface{}) {
+	ctx, span := otel.Tracer("order").Start(
+		ctx,
+		"publish_"+queueName,
+		trace.WithSpanKind(trace.SpanKindProducer),
+	)
+	defer span.End()
+
+	traceID := span.SpanContext().TraceID().String()
+
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+
+	headers := amqp.Table{}
+
+	for key, value := range carrier {
+		headers[key] = value
+	}
+
 	body, err := json.Marshal(event)
 	if err != nil {
-		log.Println("Ошибка сериализации", err)
+		slog.Error("Ошибка сериализации", "error", err,
+			"trace_id", traceID)
 		return
 	}
 
@@ -96,17 +123,21 @@ func publishEvent(queueName string, event interface{}) {
 		amqp.Publishing{ //сообщение для отправки
 			ContentType: "application/json",
 			Body:        body,
+			Headers:     headers,
 		},
 	)
 	if err != nil {
-		log.Println("Ошибка публикации", err)
+		slog.Error("Ошибка публикации", "error", err,
+			"trace_id", traceID)
 		return
 	}
 
-	log.Printf("Опубликовано в %s: %s\n", queueName, string(body))
+	slog.Info("Опубликовано", "queue", queueName,
+		"body", string(body),
+		"trace_id", traceID)
 }
 
-func subscribeToQueue(queueName string, handler func([]byte)) {
+func subscribeToQueue(queueName string, handler func(context.Context, []byte)) {
 	msgs, err := rabbitChannel.Consume( //метод канала
 		queueName, //имя очереди
 		"",        //consumer tag
@@ -117,13 +148,41 @@ func subscribeToQueue(queueName string, handler func([]byte)) {
 		nil,       //args
 	)
 	if err != nil {
-		log.Fatal("Ошибка подписки:", err)
+		slog.Error("Ошибка подписки", "error", err)
+		os.Exit(1)
 	}
 
 	go func() {
 		for msg := range msgs {
-			log.Printf("Получено из %s: %s\n", queueName, string(msg.Body))
-			handler(msg.Body)
+			func() {
+				carrier := propagation.MapCarrier{}
+
+				for key, value := range msg.Headers {
+					if str, ok := value.(string); ok {
+						carrier[key] = str
+					}
+				}
+
+				ctx := otel.GetTextMapPropagator().Extract(
+					context.Background(),
+					carrier,
+				)
+
+				ctx, span := otel.Tracer("order").Start(
+					ctx,
+					"consume_"+queueName,
+					trace.WithSpanKind(trace.SpanKindConsumer),
+				)
+				defer span.End()
+
+				traceID := span.SpanContext().TraceID().String()
+
+				slog.Info("Получено", "queue", queueName,
+					"body", string(msg.Body),
+					"trace_id", traceID)
+
+				handler(ctx, msg.Body)
+			}()
 		}
 	}()
 }

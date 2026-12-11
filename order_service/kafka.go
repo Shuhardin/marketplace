@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -23,30 +26,54 @@ func InitKafkaProducer(brokers []string) {
 		Balancer:               &kafka.LeastBytes{},
 		AllowAutoTopicCreation: true,
 	}
-	log.Printf("Kafka Writer готов к работе (топик: %s)", kafkaTopic)
+	slog.Info("Kafka Writer готов к работе", "topic", kafkaTopic)
 }
 
-func publishToKafka(e Event) error {
+func publishToKafka(ctx context.Context, e Event) error {
+	ctx, span := otel.Tracer("order").Start(
+		ctx,
+		"publish_"+e.EventType,
+		trace.WithSpanKind(trace.SpanKindProducer),
+	)
+	defer span.End()
+
+	traceID := span.SpanContext().TraceID().String()
+
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+
+	var headers []kafka.Header
+
+	for key, value := range carrier {
+		headers = append(headers, kafka.Header{
+			Key:   key,
+			Value: []byte(value),
+		})
+	}
+
 	data, err := json.Marshal(e)
 	if err != nil {
 		return err
 	}
 
-	log.Printf("ПОПЫТКА ОТПРАВИТЬ В КАФКУ %s", e.EventType)
+	slog.Info("ПОПЫТКА ОТПРАВИТЬ В КАФКУ", "event_type", e.EventType,
+		"trace_id", traceID)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	err = kafkaWriter.WriteMessages(ctx, kafka.Message{
-		Key:   []byte(e.OrderID),
-		Value: data,
+		Key:     []byte(e.OrderID),
+		Value:   data,
+		Headers: headers,
 	})
 
 	if err != nil {
-		log.Printf("Ошибка отправки в Kafka: %v", err)
+		slog.Error("Ошибка отправки в Kafka", "error", err,
+			"trace_id", traceID)
 		return err
 	}
-	log.Printf("ОТПРАВЛЕНО В КАФКА %s", e.EventType)
+	slog.Info("ОТПРАВЛЕНО В КАФКА", "event_type", e.EventType, "trace_id", traceID)
 
 	return nil
 }
@@ -63,24 +90,52 @@ func StartProjectionWorker(brokers []string) {
 			MaxBytes: 10e6,
 		})
 		defer reader.Close()
-		log.Println("Kafka reader запущен")
+		slog.Info("Kafka reader запущен")
 
 		for { // Бесконечный цикл чтения
 			msg, err := reader.ReadMessage(context.Background())
 			if err != nil {
-				log.Printf("Ошибка чтения из Kafka: %v", err)
+				slog.Error("Ошибка чтения из Kafka", "error", err)
 				time.Sleep(2 * time.Second) // Если кафка упал, то ждем и пробуем через время снова
 				continue
 			}
 
-			var event Event
-			if err := json.Unmarshal(msg.Value, &event); err != nil {
-				log.Printf("Ошибка парсинга события из Kafka: %v", err)
-				continue
-			}
+			func() {
+				carrier := propagation.MapCarrier{}
 
-			updateReadModel(event)
-			log.Printf("Проекция обновлена: заказ %s, событие %s", event.OrderID, event.EventType)
+				for _, header := range msg.Headers {
+					carrier[header.Key] = string(header.Value)
+				}
+
+				ctx := otel.GetTextMapPropagator().Extract(
+					context.Background(),
+					carrier,
+				)
+
+				ctx, span := otel.Tracer("order").Start(
+					ctx,
+					"consume_kafka_event",
+					trace.WithSpanKind(trace.SpanKindConsumer),
+				)
+				defer span.End()
+
+				traceID := span.SpanContext().TraceID().String()
+
+				var event Event
+				if err := json.Unmarshal(msg.Value, &event); err != nil {
+					slog.Error("Ошибка парсинга события из Kafka",
+						"error", err,
+						"trace_id", traceID)
+					return
+				}
+
+				updateReadModel(event)
+
+				slog.Info("Проекция обновлена",
+					"order_id", event.OrderID,
+					"event_type", event.EventType,
+					"trace_id", traceID)
+			}()
 		}
 	}()
 }
